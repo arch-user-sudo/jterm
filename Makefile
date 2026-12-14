@@ -11,6 +11,7 @@ SYSCONFDIR  ?= /etc
 MANDIR      ?= $(DATADIR)/man
 DOCDIR      ?= $(DATADIR)/doc/jterm
 APPDIR      ?= $(DATADIR)/applications
+ICONDIR     ?= $(DATADIR)/icons/hicolor
 TERMINFODIR ?= $(DATADIR)/terminfo
 
 CC          ?= cc
@@ -185,6 +186,14 @@ install: all
 	install -Dm755 $(BUILDDIR)/jterm $(DESTDIR)$(BINDIR)/jterm
 	install -Dm755 $(BUILDDIR)/jtermctl $(DESTDIR)$(BINDIR)/jtermctl
 	install -Dm644 jterm.desktop $(DESTDIR)$(APPDIR)/jterm.desktop
+	install -Dm644 jtermclient.desktop $(DESTDIR)$(APPDIR)/jtermclient.desktop
+	install -Dm644 icons/jterm.svg \
+		$(DESTDIR)$(ICONDIR)/scalable/apps/jterm.svg
+	install -Dm644 icons/jterm.png \
+		$(DESTDIR)$(ICONDIR)/256x256/apps/jterm.png
+	@if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
+		gtk-update-icon-cache -f -t $(DESTDIR)$(ICONDIR) >/dev/null 2>&1 || true; \
+	fi
 
 install-terminfo: $(BUILDDIR)/jterm.info.preprocessed
 	mkdir -p $(DESTDIR)$(TERMINFODIR)

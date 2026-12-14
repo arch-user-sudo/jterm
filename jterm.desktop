@@ -4,6 +4,7 @@ Name=jterm
 GenericName=Terminal Emulator
 Comment=Wayland terminal emulator
 Exec=jterm
+Icon=jterm
 Terminal=false
 Categories=System;TerminalEmulator;
 StartupNotify=true
