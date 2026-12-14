@@ -3205,9 +3205,16 @@ struct terminal {
         } chains;
 
         /* Cache key for the Cairo background sub-surface paint, plus
-         * the float scratch buffer used for dithered down-conversion */
+         * the float scratch buffer used for dithered down-conversion.
+         * width/height/accent/alpha/scale describe the last buffer
+         * actually painted and attached; valid means that buffer was
+         * dithered (not just direct-painted).  stretched_width/height
+         * are the physical window size the buffer is currently
+         * viewport-stretched to while an interactive resize drag is
+         * in progress (0 when not stretched). */
         struct {
             int width, height;
+            int stretched_width, stretched_height;
             uint32_t accent;
             uint16_t alpha;
             float scale;
@@ -20222,7 +20229,10 @@ reload_fonts(struct terminal *term, bool resize_grid)
 #endif
     }
 
-    struct fcft_font *fonts[4];
+    /* Zero-initialized: if a loader thread fails to start, its slot
+     * is never written, and the failure path below destroys all four
+     * slots (fcft_destroy(NULL) is a no-op). */
+    struct fcft_font *fonts[4] = {NULL, NULL, NULL, NULL};
     struct font_load_data data[4] = {
         {count_regular,     names_regular,     attrs[0], options, &fonts[0]},
         {count_bold,        names_bold,        attrs[1], options, &fonts[1]},
@@ -22966,7 +22976,8 @@ term_bell(struct terminal *term)
 bool
 term_spawn_new(const struct terminal *term)
 {
-    xassert(term->argc > 0);
+    if (term->argc <= 0)
+        return false;
     char *argv[term->argc + 1];
 
     argv[0] = term->jterm_exe;
@@ -28244,6 +28255,8 @@ value_to_fonts(struct context *ctx)
 
 err:
     free(copy);
+    for (size_t i = 0; i < count; i++)
+        free(fonts[i].pattern);
     free(fonts);
     return (struct config_font_list){.arr = NULL, .count = 0};
 }
@@ -39141,6 +39154,10 @@ draw_cursor(const struct terminal *term, const struct cell *cell,
 static uint32_t jterm_accent_rgb = 0xe8a03c;
 /* Last explicit (non-rainbow) accent; restored when rainbow is switched off. */
 static uint32_t jterm_accent_base_rgb = 0xe8a03c;
+/* Rainbow accent cycling; defined here (rather than with the control
+ * socket at the bottom of the file) because jterm_bg_paint() needs to
+ * know whether the accent is animating. */
+static bool jterm_rainbow = false;
 
 /*
  * Background: jtfiles' base gradient + accent glows, with the glows
@@ -39172,6 +39189,50 @@ static cairo_surface_t *jterm_corner_glow;
 static uint32_t jterm_glow_accent;
 static bool jterm_glow_valid;
 static mtx_t jterm_glow_lock;   /* mtx_init()'d in jterm_server_main() */
+
+/* Radial alpha profiles of the two glow surfaces, extracted along +x
+ * from the centre whenever the surfaces are (re)built.  The alpha
+ * stops are accent-independent, so the profiles stay valid across
+ * accent changes; the analytic dithered paint samples these instead
+ * of painting the surfaces into a float intermediate.  Guarded by
+ * jterm_glow_lock. */
+#define JTERM_GLOW_PROF_N 256
+static float jterm_glow_prof_ambient[JTERM_GLOW_PROF_N + 1];
+static float jterm_glow_prof_corner[JTERM_GLOW_PROF_N + 1];
+
+static inline float
+jterm_glow_prof_sample(const float *prof, float frac)
+{
+    float pos = frac * (float)JTERM_GLOW_PROF_N;
+    int i = (int)pos;
+    if (i >= JTERM_GLOW_PROF_N)
+        return prof[JTERM_GLOW_PROF_N];
+    float f = pos - (float)i;
+    return prof[i] + (prof[i + 1] - prof[i]) * f;
+}
+
+/* Extract/reset one glow surface's radial alpha profile.  Caller must
+ * hold jterm_glow_lock. */
+static void
+jterm_glow_prof_extract(cairo_surface_t *s, float *prof)
+{
+    memset(prof, 0, sizeof(float) * (JTERM_GLOW_PROF_N + 1));
+    if (s == NULL || cairo_surface_status(s) != CAIRO_STATUS_SUCCESS)
+        return;
+    const int size = cairo_image_surface_get_width(s);
+    const int stride_words = cairo_image_surface_get_stride(s) / 4;
+    const uint32_t *data = (const uint32_t *)cairo_image_surface_get_data(s);
+    if (data == NULL || size <= 2 || stride_words <= 0)
+        return;
+    const int c = size / 2;
+    for (int i = 0; i <= JTERM_GLOW_PROF_N; i++) {
+        int x = c + (int)lroundf((float)i / (float)JTERM_GLOW_PROF_N *
+                                  (float)(size / 2 - 1));
+        if (x >= size)
+            x = size - 1;
+        prof[i] = ((data[c * stride_words + x] >> 24) & 0xff) / 255.0f;
+    }
+}
 
 static cairo_surface_t *
 jterm_glow_make(double inner_ratio, uint32_t rgb, double a0, double amid)
@@ -39214,6 +39275,8 @@ jterm_glow_destroy_locked(void)
         cairo_surface_destroy(jterm_corner_glow);
         jterm_corner_glow = NULL;
     }
+    memset(jterm_glow_prof_ambient, 0, sizeof(jterm_glow_prof_ambient));
+    memset(jterm_glow_prof_corner, 0, sizeof(jterm_glow_prof_corner));
     jterm_glow_valid = false;
 }
 
@@ -39236,6 +39299,8 @@ jterm_glow_ensure(void)
                                          0.035, -1.0);
     jterm_corner_glow = jterm_glow_make(8.0 / 260.0, jterm_accent_rgb,
                                         0.075, 0.018);
+    jterm_glow_prof_extract(jterm_ambient_glow, jterm_glow_prof_ambient);
+    jterm_glow_prof_extract(jterm_corner_glow, jterm_glow_prof_corner);
     jterm_glow_accent = jterm_accent_rgb;
     jterm_glow_valid = true;   /* even on failure: sample() returns 0 */
     mtx_unlock(&jterm_glow_lock);
@@ -39327,20 +39392,32 @@ jterm_bg_rgb_at(const struct terminal *term, int x, int y)
     double rg = (0x07 + (0x03 - 0x07) * t) / 255.0;
     double rb = (0x08 + (0x03 - 0x08) * t) / 255.0;
 
-    double ar = ((jterm_accent_rgb >> 16) & 0xff) / 255.0;
-    double ag = ((jterm_accent_rgb >> 8) & 0xff) / 255.0;
-    double ab = (jterm_accent_rgb & 0xff) / 255.0;
-
     if (!jterm_glow_valid)
         jterm_glow_ensure();
 
     double s = term->scale > 0 ? (double)term->scale : 1.0;
+
+    /*
+     * This runs on render-worker threads in the baked-gradient
+     * fallback.  Hold jterm_glow_lock across the accent read, the
+     * surface pointer copy and the sampling itself: the main thread
+     * destroys and recreates the surfaces under the same lock in
+     * jterm_glow_ensure() (accent changes), and sampling a surface
+     * whose image data is being freed would be a use-after-free.
+     * jterm_apply_accent() likewise writes jterm_accent_rgb under
+     * this lock.
+     */
+    mtx_lock(&jterm_glow_lock);
+    const uint32_t accent = jterm_accent_rgb;
     const struct {
         cairo_surface_t *surf; double cx, cy, radius;
     } glows[] = {
         { jterm_ambient_glow, 0.62 * term->width, 120.0 * s, 520.0 * s },
         { jterm_corner_glow, 36.0 * s, 30.0 * s, 260.0 * s },
     };
+    double ar = ((accent >> 16) & 0xff) / 255.0;
+    double ag = ((accent >> 8) & 0xff) / 255.0;
+    double ab = (accent & 0xff) / 255.0;
     for (size_t i = 0; i < sizeof(glows) / sizeof(glows[0]); i++) {
         double a = jterm_glow_sample_alpha(glows[i].surf, glows[i].cx,
                                            glows[i].cy, glows[i].radius, x, y);
@@ -39348,6 +39425,7 @@ jterm_bg_rgb_at(const struct terminal *term, int x, int y)
         rg += (ag - rg) * a;
         rb += (ab - rb) * a;
     }
+    mtx_unlock(&jterm_glow_lock);
 
     if (rr > 1) rr = 1;
     if (rg > 1) rg = 1;
@@ -39395,12 +39473,17 @@ jterm_bg_paint_cairo(cairo_t *cr, struct terminal *term, uint16_t alpha)
     cairo_paint(cr);
     cairo_pattern_destroy(base);
 
-    /* Accent glows, same centres/radii as jterm_bg_rgb_at() */
+    /* Accent glows, same centres/radii as jterm_bg_rgb_at().  Hold
+     * the glow lock across the paints: rebuilds destroy and recreate
+     * the surfaces under the same lock, so the pointers must not be
+     * used unlocked. */
     double s = term->scale > 0 ? (double)term->scale : 1.0;
+    mtx_lock(&jterm_glow_lock);
     jterm_glow_paint_scaled(cr, jterm_ambient_glow,
                             0.62 * term->width, 120.0 * s, 520.0 * s);
     jterm_glow_paint_scaled(cr, jterm_corner_glow,
                             36.0 * s, 30.0 * s, 260.0 * s);
+    mtx_unlock(&jterm_glow_lock);
 
     /* Overall opacity from the terminal's alpha setting */
     if (alpha != 0xffff) {
@@ -39408,6 +39491,177 @@ jterm_bg_paint_cairo(cairo_t *cr, struct terminal *term, uint16_t alpha)
         cairo_set_source_rgba(cr, 0, 0, 0, 1.0 - alpha / 65535.0);
         cairo_paint(cr);
     }
+}
+
+/* Build one row (3 floats/pixel, 0..255 premultiplied range) of the
+ * analytic background: vertical base gradient with the two glow
+ * profiles composited over it, scaled by the overall alpha. */
+static void
+jterm_bg_build_row(float *out, int width, int y, int height, float af,
+                   const float *prof_ambient, const float *prof_corner,
+                   float cx1, float cy1, float radius1, float radius1_sq,
+                   float cx2, float cy2, float radius2, float radius2_sq,
+                   float ar, float ag, float ab)
+{
+    const float t = height > 1 ? (float)y / (float)(height - 1) : 0.0f;
+    const float base_r = 7.0f + (3.0f - 7.0f) * t;
+    const float base_g = base_r;
+    const float base_b = 8.0f + (3.0f - 8.0f) * t;
+    const float dy1 = (float)y - cy1;
+    const float dy2 = (float)y - cy2;
+
+    for (int x = 0; x < width; x++) {
+        float r = base_r, g = base_g, b = base_b;
+
+        float dx = (float)x - cx1;
+        float d2 = dx * dx + dy1 * dy1;
+        if (d2 < radius1_sq) {
+            float a = jterm_glow_prof_sample(prof_ambient,
+                                             sqrtf(d2) / radius1);
+            r += (ar - r) * a;
+            g += (ag - g) * a;
+            b += (ab - b) * a;
+        }
+
+        dx = (float)x - cx2;
+        d2 = dx * dx + dy2 * dy2;
+        if (d2 < radius2_sq) {
+            float a = jterm_glow_prof_sample(prof_corner,
+                                             sqrtf(d2) / radius2);
+            r += (ar - r) * a;
+            g += (ag - g) * a;
+            b += (ab - b) * a;
+        }
+
+        float *px = &out[x * 3];
+        px[0] = r * af;
+        px[1] = g * af;
+        px[2] = b * af;
+    }
+}
+
+/*
+ * Dithered settle paint without the Cairo float intermediate: build
+ * the background analytically (above) two rows at a time and
+ * Floyd-Steinberg-dither it (serpentine) straight into the 8-bit
+ * buffer.  This is several times faster than painting the gradient
+ * and glows into CAIRO_FORMAT_RGBA128F (whose software rasterizer
+ * dominates the old cost) and dithering that, and it needs no
+ * w*h*16 scratch buffer; colours match the Cairo paint to within
+ * 1/255 everywhere.  The overall alpha is uniform over the window,
+ * so it is quantized once, outside the loop.  Caller must have
+ * called jterm_glow_ensure().
+ */
+static bool
+jterm_bg_paint_analytic(struct terminal *term, struct buffer *buf,
+                        uint16_t alpha)
+{
+    const int width = buf->width;
+    const int height = buf->height;
+    if (width <= 0 || height <= 0)
+        return false;
+
+    uint32_t *dst = buf->data;
+    const int dst_stride_words = buf->stride / 4;
+
+    const float af = alpha / 65535.0f;
+    int qa = (int)lroundf(af * 255.0f);
+    qa = qa < 0 ? 0 : (qa > 255 ? 255 : qa);
+
+    /* Main thread only (apply_accent is main-thread too), but take
+     * the profiles under the lock: glow rebuilds rewrite them. */
+    float prof_ambient[JTERM_GLOW_PROF_N + 1];
+    float prof_corner[JTERM_GLOW_PROF_N + 1];
+    mtx_lock(&jterm_glow_lock);
+    memcpy(prof_ambient, jterm_glow_prof_ambient, sizeof(prof_ambient));
+    memcpy(prof_corner, jterm_glow_prof_corner, sizeof(prof_corner));
+    const uint32_t accent = jterm_accent_rgb;
+    mtx_unlock(&jterm_glow_lock);
+
+    const float ar = (float)((accent >> 16) & 0xff);
+    const float ag = (float)((accent >> 8) & 0xff);
+    const float ab = (float)(accent & 0xff);
+
+    const float s = term->scale > 0 ? term->scale : 1.0f;
+    const float cx1 = 0.62f * (float)term->width, cy1 = 120.0f * s;
+    const float radius1 = 520.0f * s;
+    const float cx2 = 36.0f * s, cy2 = 30.0f * s;
+    const float radius2 = 260.0f * s;
+
+    float *rows[2];
+    rows[0] = xmalloc(sizeof(float) * 3 * (size_t)width);
+    rows[1] = xmalloc(sizeof(float) * 3 * (size_t)width);
+
+    jterm_bg_build_row(rows[0], width, 0, height, af,
+                       prof_ambient, prof_corner,
+                       cx1, cy1, radius1, radius1 * radius1,
+                       cx2, cy2, radius2, radius2 * radius2,
+                       ar, ag, ab);
+
+    for (int y = 0; y < height; y++) {
+        float *cur = rows[y & 1];
+        float *nxt = rows[(y & 1) ^ 1];
+
+        if (y + 1 < height) {
+            jterm_bg_build_row(nxt, width, y + 1, height, af,
+                               prof_ambient, prof_corner,
+                               cx1, cy1, radius1, radius1 * radius1,
+                               cx2, cy2, radius2, radius2 * radius2,
+                               ar, ag, ab);
+        }
+
+        const int dir = (y & 1) ? -1 : 1;
+        uint32_t *out_row = &dst[(size_t)y * dst_stride_words];
+
+        for (int xi = 0; xi < width; xi++) {
+            const int x = dir > 0 ? xi : width - 1 - xi;
+            float *px = &cur[x * 3];
+
+            float v = px[0];
+            int q0 = (int)(v + 0.5f);
+            q0 = q0 < 0 ? 0 : (q0 > 255 ? 255 : q0);
+            const float e0 = v - (float)q0;
+
+            v = px[1];
+            int q1 = (int)(v + 0.5f);
+            q1 = q1 < 0 ? 0 : (q1 > 255 ? 255 : q1);
+            const float e1 = v - (float)q1;
+
+            v = px[2];
+            int q2 = (int)(v + 0.5f);
+            q2 = q2 < 0 ? 0 : (q2 > 255 ? 255 : q2);
+            const float e2 = v - (float)q2;
+
+            out_row[x] = ((uint32_t)qa << 24) | ((uint32_t)q0 << 16) |
+                         ((uint32_t)q1 << 8) | (uint32_t)q2;
+
+            const int ahead = x + dir;
+            if (ahead >= 0 && ahead < width) {
+                float *np = &cur[ahead * 3];
+                np[0] += e0 * (7.0f / 16.0f);
+                np[1] += e1 * (7.0f / 16.0f);
+                np[2] += e2 * (7.0f / 16.0f);
+            }
+            if (y + 1 < height) {
+                const int below[3] = { x - dir, x, x + dir };
+                const float wts[3] = { 3.0f / 16.0f, 5.0f / 16.0f,
+                                       1.0f / 16.0f };
+                for (int k = 0; k < 3; k++) {
+                    const int nx = below[k];
+                    if (nx < 0 || nx >= width)
+                        continue;
+                    float *np = &nxt[nx * 3];
+                    np[0] += e0 * wts[k];
+                    np[1] += e1 * wts[k];
+                    np[2] += e2 * wts[k];
+                }
+            }
+        }
+    }
+
+    free(rows[0]);
+    free(rows[1]);
+    return true;
 }
 
 /*
@@ -39419,9 +39673,12 @@ jterm_bg_paint_cairo(cairo_t *cr, struct terminal *term, uint16_t alpha)
  *
  * The gradient spans only a handful of 8-bit levels (#070708 ->
  * #030303), so painting straight into the 8-bit buffer shows
- * hard posterization bands.  Unless we are mid-resize-drag, paint
- * into a float intermediate first and down-convert with
- * Floyd-Steinberg error-diffusion dithering.
+ * hard posterization bands.  At rest (and while rainbow is off),
+ * the background is computed analytically and down-converted with
+ * Floyd-Steinberg error-diffusion dithering; mid-resize it is not
+ * repainted at all (the previous buffer is viewport-stretched to
+ * the window, see below), and while rainbow animates the accent
+ * it is direct-painted.
  *
  * Repaints only when size/accent/alpha/scale changed since the
  * last paint.  Called from grid_render() (main thread, before
@@ -39445,6 +39702,49 @@ jterm_bg_paint(struct terminal *term)
         term->render.jterm_bg.alpha == alpha && term->render.jterm_bg.scale == term->scale)
         return;
 
+    /*
+     * Mid-drag (interactive resize): do not repaint at all.  Keep the
+     * last painted buffer attached and stretch it to the new window
+     * size via the viewport.  The background is a near-uniform dark
+     * gradient, so stretching is invisible, and it avoids a Cairo
+     * paint, a fresh SHM buffer and a full-surface commit on every
+     * configure event during the drag.  The exact buffer is painted
+     * once, at settle (is_resizing clear), below.
+     *
+     * Requires a viewport (fractional scaling or not, the helper
+     * handles both; without a viewporter we fall through and direct
+     * paint as before).
+     */
+    if (win->is_resizing && term->render.jterm_bg.width > 0 &&
+        win->jterm_bg.surface.viewport != NULL)
+    {
+        if (term->render.jterm_bg.stretched_width != term->width ||
+            term->render.jterm_bg.stretched_height != term->height)
+        {
+            wayl_surface_scale_explicit_width_height(
+                win, &win->jterm_bg.surface,
+                term->width, term->height, term->scale);
+            if (!term_fractional_scaling(term)) {
+                /*
+                 * Legacy integer scaling: the helper only sets the
+                 * buffer scale and does not stretch.  Set the
+                 * viewport destination explicitly (the same pattern
+                 * the overlay surface uses) so the old buffer covers
+                 * the new window size.  Cleared again by the next
+                 * real paint in jterm_bg_paint().
+                 */
+                wp_viewport_set_destination(
+                    win->jterm_bg.surface.viewport,
+                    (int)roundf(term->width / term->scale),
+                    (int)roundf(term->height / term->scale));
+            }
+            wl_surface_commit(win->jterm_bg.surface.surf);
+            term->render.jterm_bg.stretched_width = term->width;
+            term->render.jterm_bg.stretched_height = term->height;
+        }
+        return;
+    }
+
     jterm_glow_ensure();
 
     struct buffer *buf = shm_get_buffer(term->render.chains.jterm_bg,
@@ -39465,9 +39765,20 @@ jterm_bg_paint(struct terminal *term)
     bool painted = false;
     bool dithered = false;
 
+    if (eight_bit && !win->is_resizing && !jterm_rainbow) {
+        /*
+         * Dithered settle paint, computed analytically (see
+         * jterm_bg_paint_analytic).  Skipped while rainbow is
+         * animating the accent: a dithered repaint every 100 ms
+         * tick would saturate a core for a full-window paint;
+         * direct paints at that rate are cheap.
+         */
+        painted = jterm_bg_paint_analytic(term, buf, alpha);
+        dithered = painted;
+    }
 #if CAIRO_VERSION >= CAIRO_VERSION_ENCODE(1, 17, 2)
-    if (!win->is_resizing || ten_bgr) {
-        /* Dithered path: float intermediate -> target format */
+    else if (!eight_bit && (!win->is_resizing || ten_bgr)) {
+        /* Dithered path (10-bit formats): float intermediate -> target format */
         const int stride = cairo_format_stride_for_width(
             CAIRO_FORMAT_RGBA128F, buf->width);
         const size_t need = (size_t)stride * buf->height;
@@ -39628,10 +39939,21 @@ jterm_bg_paint(struct terminal *term)
         wl_surface_set_opaque_region(win->jterm_bg.surface.surf, NULL);
     }
     wayl_surface_scale(win, &win->jterm_bg.surface, buf, term->scale);
+    if (!term_fractional_scaling(term) &&
+        win->jterm_bg.surface.viewport != NULL)
+    {
+        /* Clear any mid-drag stretch destination (see the
+         * interactive-resize branch above): with dest unset the
+         * surface takes the buffer's logical size, i.e. exactly the
+         * window size we just painted. */
+        wp_viewport_set_destination(win->jterm_bg.surface.viewport, -1, -1);
+    }
     wl_surface_commit(win->jterm_bg.surface.surf);
 
     term->render.jterm_bg.width = term->width;
     term->render.jterm_bg.height = term->height;
+    term->render.jterm_bg.stretched_width = term->width;
+    term->render.jterm_bg.stretched_height = term->height;
     term->render.jterm_bg.accent = jterm_accent_rgb;
     term->render.jterm_bg.alpha = alpha;
     term->render.jterm_bg.scale = term->scale;
@@ -46487,6 +46809,19 @@ fdm_client(struct fdm *fdm, int fd, int events, void *data)
         free(slave_argv);
         free(envp);
         tll_free_and_free(overrides, free);
+
+        /*
+         * term_init() copied everything it needs out of the IPC
+         * buffer (exe, cwd, slave/jterm argv and env are xstrdup'd;
+         * the slave consumes its copies synchronously at spawn), and
+         * later IPC from this client is read straight from the fd.
+         * Release the buffer (up to 128 KiB) now instead of retaining
+         * it for the terminal's whole lifetime.
+         */
+        free(client->buffer.data);
+        client->buffer.data = NULL;
+        client->buffer.left = 0;
+        client->buffer.idx = 0;
     }
 
     return true;
@@ -52837,7 +53172,6 @@ static int jterm_ctl_client_fd = -1;
 static char jterm_ctl_buf[256];
 static size_t jterm_ctl_buf_len;
 static int jterm_rainbow_fd = -1;
-static bool jterm_rainbow = false;
 static double jterm_rainbow_start;
 
 
@@ -52858,7 +53192,11 @@ jterm_rainbow_color(double t)
 static void
 jterm_apply_accent(uint32_t rgb)
 {
+    /* Render workers read jterm_accent_rgb in jterm_bg_rgb_at() under
+     * the glow lock; write it under the same lock. */
+    mtx_lock(&jterm_glow_lock);
     jterm_accent_rgb = rgb;
+    mtx_unlock(&jterm_glow_lock);
     jterm_glow_ensure();   /* rebuild Cairo glow surfaces for the new accent */
     if (jterm_conf) {
         jterm_conf->colors_dark.cursor.cursor = 0xff000000 | rgb;
@@ -53035,7 +53373,14 @@ jterm_ctl_client_handler(struct fdm *fdm, int fd, int events, void *data)
         ssize_t r = read(fd, buf, sizeof(buf));
         if (r > 0) {
             size_t room = sizeof(jterm_ctl_buf) - 1 - jterm_ctl_buf_len;
-            if ((size_t)r > room) { eof = true; break; }
+            if ((size_t)r > room) {
+                /* Oversize input: drop the partial line rather than
+                 * applying it truncated as a command below. */
+                jterm_ctl_buf_len = 0;
+                jterm_ctl_buf[0] = '\0';
+                eof = true;
+                break;
+            }
             memcpy(jterm_ctl_buf + jterm_ctl_buf_len, buf, (size_t)r);
             jterm_ctl_buf_len += (size_t)r;
             jterm_ctl_buf[jterm_ctl_buf_len] = '\0';
@@ -53122,6 +53467,11 @@ static int jterm_server_main(int argc, char *const *argv)
      * itself failing, and the client application failing */
     static const int jterm_exit_failure_main = -26;
     int ret = jterm_exit_failure_main;
+
+    /* The glow lock must be initialized before any "goto out" below:
+     * the out: path unconditionally calls jterm_glow_destroy(), which
+     * locks it. */
+    mtx_init(&jterm_glow_lock, mtx_plain);
 
     sanitize_signals();
 
@@ -53217,6 +53567,8 @@ static int jterm_server_main(int argc, char *const *argv)
                     free(scheme);
                     free(host);
                     free(path);
+                    tll_free_and_free(overrides, free);
+                    free(custom_cwd);
                     return ret;
                 }
 
@@ -53233,6 +53585,8 @@ static int jterm_server_main(int argc, char *const *argv)
             struct stat st;
             if (stat(custom_cwd, &st) < 0 || !(st.st_mode & S_IFDIR)) {
                 fprintf(stderr, "error: %s: not a directory\n", optarg);
+                tll_free_and_free(overrides, free);
+                free(custom_cwd);
                 return ret;
             }
             break;
@@ -53248,6 +53602,8 @@ static int jterm_server_main(int argc, char *const *argv)
             unsigned width, height;
             if (sscanf(optarg, "%ux%u", &width, &height) != 2 || width == 0 || height == 0) {
                 fprintf(stderr, "error: invalid window-size-pixels: %s\n", optarg);
+                tll_free_and_free(overrides, free);
+                free(custom_cwd);
                 return ret;
             }
 
@@ -53261,6 +53617,8 @@ static int jterm_server_main(int argc, char *const *argv)
             unsigned width, height;
             if (sscanf(optarg, "%ux%u", &width, &height) != 2 || width == 0 || height == 0) {
                 fprintf(stderr, "error: invalid window-size-chars: %s\n", optarg);
+                tll_free_and_free(overrides, free);
+                free(custom_cwd);
                 return ret;
             }
 
@@ -53305,18 +53663,24 @@ static int jterm_server_main(int argc, char *const *argv)
 
         case 'h':
             jterm_print_usage(prog_name);
+            tll_free_and_free(overrides, free);
+            free(custom_cwd);
             return EXIT_SUCCESS;
 
         case 'e':
             break;
 
         case '?':
+            tll_free_and_free(overrides, free);
+            free(custom_cwd);
             return ret;
         }
     }
 
     if (as_server && pty_path) {
         fputs("error: --pty is incompatible with server mode\n", stderr);
+        tll_free_and_free(overrides, free);
+        free(custom_cwd);
         return ret;
     }
 
@@ -53418,6 +53782,7 @@ static int jterm_server_main(int argc, char *const *argv)
     tll_free_and_free(overrides, free);
     if (!conf_successful) {
         config_free(&conf);
+        free(custom_cwd);
         return ret;
     }
 
@@ -53501,7 +53866,6 @@ static int jterm_server_main(int argc, char *const *argv)
     jterm_fdm = fdm;
     jterm_conf = &conf;
     {
-        mtx_init(&jterm_glow_lock, mtx_plain);
         uint32_t a = 0;
         if (jterm_read_accent_conf(&a)) {
             jterm_accent_rgb = a;
@@ -53657,6 +54021,7 @@ out:
     term_destroy(term);
 
     jterm_glow_destroy();
+    mtx_destroy(&jterm_glow_lock);
     shm_fini();
     render_destroy(renderer);
     wayl_destroy(wayl);
@@ -53666,6 +54031,23 @@ out:
     fdm_signal_del(fdm, SIGUSR2);
     fdm_signal_del(fdm, SIGTERM);
     fdm_signal_del(fdm, SIGINT);
+
+    /*
+     * Unregister the control-socket and rainbow timer FDs (and a
+     * still-connected control client).  fdm_destroy() asserts the
+     * handler list is empty; leaving these registered aborted the
+     * process on every shutdown (and leaked their handlers).
+     * fdm_del() also closes the FDs.
+     */
+    if (fdm != NULL) {
+        if (jterm_ctl_client_fd >= 0)
+            fdm_del(fdm, jterm_ctl_client_fd);
+        if (jterm_ctl_fd >= 0)
+            fdm_del(fdm, jterm_ctl_fd);
+        if (jterm_rainbow_fd >= 0)
+            fdm_del(fdm, jterm_rainbow_fd);
+    }
+
     fdm_destroy(fdm);
 
     config_free(&conf);
