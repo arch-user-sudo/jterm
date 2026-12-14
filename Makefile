@@ -186,7 +186,6 @@ install: all
 	install -Dm755 $(BUILDDIR)/jterm $(DESTDIR)$(BINDIR)/jterm
 	install -Dm755 $(BUILDDIR)/jtermctl $(DESTDIR)$(BINDIR)/jtermctl
 	install -Dm644 jterm.desktop $(DESTDIR)$(APPDIR)/jterm.desktop
-	install -Dm644 jtermclient.desktop $(DESTDIR)$(APPDIR)/jtermclient.desktop
 	install -Dm644 icons/jterm.svg \
 		$(DESTDIR)$(ICONDIR)/scalable/apps/jterm.svg
 	install -Dm644 icons/jterm.png \
