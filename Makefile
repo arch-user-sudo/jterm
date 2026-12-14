@@ -191,6 +191,20 @@ install: all
 		$(DESTDIR)$(ICONDIR)/scalable/apps/jterm.svg
 	install -Dm644 icons/jterm.png \
 		$(DESTDIR)$(ICONDIR)/256x256/apps/jterm.png
+	@if [ ! -d $(DESTDIR)/etc/jt ]; then \
+		install -d -m755 $(DESTDIR)/etc/jt; \
+	fi
+	@if [ -f $(DESTDIR)/etc/jt/terminal.conf ]; then \
+		chmod 0666 $(DESTDIR)/etc/jt/terminal.conf; \
+	else \
+		printf '%s\n' \
+			'# jtsettings terminal font configuration' \
+			'# Read by jterm; any user may edit this file.' \
+			'# A fontconfig pattern may be used for font=, e.g. font=Monospace:size=12' \
+			'font=Monospace' \
+			'size=12' > $(DESTDIR)/etc/jt/terminal.conf; \
+		chmod 0666 $(DESTDIR)/etc/jt/terminal.conf; \
+	fi
 	@if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
 		gtk-update-icon-cache -f -t $(DESTDIR)$(ICONDIR) >/dev/null 2>&1 || true; \
 	fi

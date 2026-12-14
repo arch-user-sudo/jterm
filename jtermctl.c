@@ -5,7 +5,8 @@
  *   jtermctl accent '#RRGGBB'   change the accent live
  *   jtermctl '#RRGGBB'          shorthand for the same
  *   jtermctl rainbow [on|off|toggle]   cycle accent colours
- *   jtermctl reload             re-read /etc/jt/accent.conf
+ *   jtermctl fonts              re-read /etc/jt/terminal.conf (font+size)
+ *   jtermctl reload             re-read /etc/jt/accent.conf and terminal.conf
  *
  * JTLab does not need this binary: it writes the same lines directly
  * to $XDG_RUNTIME_DIR/jterm-ctl.sock (theme_send_line()).
@@ -65,11 +66,12 @@ static void
 usage(const char *prog)
 {
     fprintf(stderr,
-            "usage: %s accent '#RRGGBB'|rainbow [on|off|toggle]|reload\n"
+            "usage: %s accent '#RRGGBB'|rainbow [on|off|toggle]|fonts|reload\n"
             "       %s '#RRGGBB'\n"
             "  accent COLOR   change the accent while jterm is running\n"
             "  rainbow        cycle accent colours (toggle; on|off explicit)\n"
-            "  reload         re-read /etc/jt/accent.conf\n",
+            "  fonts          re-read /etc/jt/terminal.conf font+size\n"
+            "  reload         re-read /etc/jt/accent.conf and terminal.conf\n",
             prog, prog);
 }
 
@@ -106,6 +108,12 @@ main(int argc, char *argv[])
             usage(argv[0]);
             return 1;
         }
+    } else if (!strcmp(argv[1], "fonts")) {
+        if (argc != 2) {
+            usage(argv[0]);
+            return 1;
+        }
+        snprintf(msg, sizeof(msg), "fonts\n");
     } else if (!strcmp(argv[1], "reload")) {
         if (argc != 2) {
             usage(argv[0]);

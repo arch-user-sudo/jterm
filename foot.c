@@ -1340,6 +1340,10 @@ struct config {
     bool gamma_correct;
     bool uppercase_regex_insert;
     struct config_font_list fonts[4];
+    /* True when fonts[0] came from /etc/jt/terminal.conf (or its Monospace
+     * fallback) rather than a -f/--font or font= override, so a later
+     * terminal.conf reload may replace it. */
+    bool jt_terminal_font;
     struct font_size_adjustment font_size_adjustment;
 
     /* Custom font metrics (-1 = use real font metrics) */
@@ -28456,6 +28460,8 @@ parse_section_main(struct context *ctx)
 
         config_font_list_destroy(&conf->fonts[idx]);
         conf->fonts[idx] = new_list;
+        if (idx == 0)
+            conf->jt_terminal_font = false;
         return true;
     }
 
@@ -30708,10 +30714,15 @@ config_font_list_clone(struct config_font_list *dst,
     }
 }
 
+/* Read a font= value (or terminal_font=, font_family=, or a bare family
+ * name) from a shared config file under /etc/jt/.  The value is passed
+ * whole to config_font_parse(), so a hand-edited fontconfig pattern such as
+ * "Monospace:size=12" works.  Returns NULL when the file has no usable
+ * entry. */
 static char *
-jterm_read_fonts_conf(void)
+jterm_read_font_conf(const char *path)
 {
-    FILE *f = fopen("/etc/jt/fonts.conf", "r");
+    FILE *f = fopen(path, "r");
     if (!f)
         return NULL;
 
@@ -30740,13 +30751,84 @@ jterm_read_fonts_conf(void)
         }
         if (!*value)
             continue;
-        if (!*key || strcasecmp(key, "font") == 0 || strcasecmp(key, "font_family") == 0) {
+        if (!*key || strcasecmp(key, "font") == 0 ||
+            strcasecmp(key, "font_family") == 0 ||
+            strcasecmp(key, "terminal_font") == 0) {
             result = xstrdup(value);
             break;
         }
     }
     fclose(f);
     return result;
+}
+
+/* Read size= (or font_size= / terminal_font_size=) in points from
+ * /etc/jt/terminal.conf.  Returns 0 when unset or invalid. */
+static double
+jterm_read_terminal_font_size(void)
+{
+    FILE *f = fopen("/etc/jt/terminal.conf", "r");
+    if (!f)
+        return 0;
+
+    char line[256];
+    double result = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        char *end = p + strlen(p);
+        while (end > p && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t'))
+            *--end = '\0';
+        if (!*p || *p == '#')
+            continue;
+
+        char *eq = strchr(p, '=');
+        if (!eq)
+            continue;
+        *eq = '\0';
+        char *key = p;
+        char *value = eq + 1;
+        char *kend = key + strlen(key);
+        while (kend > key && (kend[-1] == ' ' || kend[-1] == '\t'))
+            *--kend = '\0';
+        while (*value == ' ' || *value == '\t') value++;
+        if (!*value)
+            continue;
+        if (strcasecmp(key, "size") == 0 ||
+            strcasecmp(key, "font_size") == 0 ||
+            strcasecmp(key, "terminal_font_size") == 0) {
+            char *endp = NULL;
+            double v = strtod(value, &endp);
+            if (endp != value && v > 0 && v <= 200)
+                result = v;
+            break;
+        }
+    }
+    fclose(f);
+    return result;
+}
+
+/* Parse the terminal font from /etc/jt/terminal.conf: the font= value as a
+ * fontconfig pattern (so an embedded :size= works), with an explicit size=
+ * key taking precedence over any size in the pattern.  Falls back to
+ * Monospace.  Returns false only when even Monospace fails to parse. */
+static bool
+jterm_terminal_font_from_conf(struct config_font *font)
+{
+    char *jt_font = jterm_read_font_conf("/etc/jt/terminal.conf");
+    bool loaded = config_font_parse(jt_font ? jt_font : "Monospace", font);
+    if (!loaded)
+        loaded = config_font_parse("Monospace", font);
+    free(jt_font);
+    if (!loaded)
+        return false;
+
+    double size = jterm_read_terminal_font_size();
+    if (size > 0) {
+        font->pt_size = size;
+        font->px_size = -1;
+    }
+    return true;
 }
 
 static bool
@@ -30995,37 +31077,28 @@ config_load(struct config *conf,
     add_default_mouse_bindings(conf);
 
     (void)errors_are_fatal;
-    /* No config file is read: built-in defaults plus CLI overrides only. */
+    /* No user config file is read: built-in defaults plus CLI overrides,
+     * with the system terminal font from /etc/jt/terminal.conf filling in
+     * when no font was given on the command line (see below). */
 
     if (!config_override_apply(conf, overrides, errors_are_fatal))
         ret = !errors_are_fatal;
 
     if (ret && conf->fonts[0].count == 0) {
-        char *jt_font = jterm_read_fonts_conf();
-        const char *font_name = jt_font ? jt_font : "monospace";
+        /* No font from the command line: use the terminal font configured
+         * in jtsettings (/etc/jt/terminal.conf, font= plus size=), falling
+         * back to Monospace.  The shared interface font in
+         * /etc/jt/fonts.conf is deliberately not consulted. */
         struct config_font font;
-        if (!config_font_parse(font_name, &font)) {
-            if (jt_font) {
-                free(jt_font);
-                jt_font = NULL;
-                if (!config_font_parse("monospace", &font)) {
-                    LOG_ERR("failed to load fallback font 'monospace'");
-                    ret = false;
-                } else {
-                    conf->fonts[0].count = 1;
-                    conf->fonts[0].arr = xmalloc(sizeof(font));
-                    conf->fonts[0].arr[0] = font;
-                }
-            } else {
-                LOG_ERR("failed to load font 'monospace' - no fonts installed?");
-                ret = false;
-            }
-        } else {
+        if (jterm_terminal_font_from_conf(&font)) {
             conf->fonts[0].count = 1;
             conf->fonts[0].arr = xmalloc(sizeof(font));
             conf->fonts[0].arr[0] = font;
+            conf->jt_terminal_font = true;
+        } else {
+            LOG_ERR("failed to load font 'Monospace' - no fonts installed?");
+            ret = false;
         }
-        free(jt_font);
     }
 
     /* Apply startup accent from /etc/jt/accent.conf */
@@ -52830,6 +52903,64 @@ jterm_parse_rgb(const char *s, uint32_t *rgb)
     return true;
 }
 
+/* Replace fonts[0] in one config with the newly parsed terminal font.
+ * Only configs whose font came from /etc/jt/terminal.conf are touched, so
+ * a -f/--font override on the server or a client keeps its font.  The CSD
+ * font is replaced too when it was cloned from fonts[0] (same pattern). */
+static void
+jterm_apply_terminal_font_to_conf(struct config *conf,
+                                  const struct config_font *font)
+{
+    if (conf == NULL || !conf->jt_terminal_font)
+        return;
+    if (conf->fonts[0].count == 0)
+        return;
+
+    char *old_pattern = conf->fonts[0].arr[0].pattern;
+    bool csd_was_cloned = conf->csd.font.count > 0 && old_pattern != NULL &&
+        strcmp(conf->csd.font.arr[0].pattern, old_pattern) == 0;
+    free(old_pattern);
+    conf->fonts[0].arr[0].pattern = xstrdup(font->pattern);
+    conf->fonts[0].arr[0].pt_size = font->pt_size;
+    conf->fonts[0].arr[0].px_size = font->px_size;
+
+    if (csd_was_cloned) {
+        free(conf->csd.font.arr[0].pattern);
+        conf->csd.font.arr[0].pattern = xstrdup(font->pattern);
+        conf->csd.font.arr[0].pt_size = font->pt_size;
+        conf->csd.font.arr[0].px_size = font->px_size;
+    }
+}
+
+/* Re-read /etc/jt/terminal.conf and apply font+size to the server config
+ * and every live terminal, so jtsettings changes take effect without
+ * restarting jterm.  Per-terminal Ctrl+/- size adjustments are reset to
+ * the configured size, as term_font_size_reset() would. */
+static void
+jterm_reload_terminal_font(void)
+{
+    struct config_font font;
+    if (!jterm_terminal_font_from_conf(&font))
+        return;
+
+    jterm_apply_terminal_font_to_conf(jterm_conf, &font);
+
+    if (jterm_wayl) {
+        tll_foreach(jterm_wayl->terms, it) {
+            struct terminal *term = it->item;
+            struct config *conf = (struct config *)term->conf;
+            if (conf == NULL || !conf->jt_terminal_font)
+                continue;
+            if (conf != jterm_conf)
+                jterm_apply_terminal_font_to_conf(conf, &font);
+            load_fonts_from_conf(term);
+            csd_reload_font(term->window, -1.);
+        }
+    }
+
+    free(font.pattern);
+}
+
 static void
 jterm_ctl_handle_line(char *line)
 {
@@ -52865,6 +52996,10 @@ jterm_ctl_handle_line(char *line)
         }
         return;
     }
+    if (strcmp(line, "fonts") == 0) {
+        jterm_reload_terminal_font();
+        return;
+    }
     if (strcmp(line, "reload") == 0) {
         uint32_t rgb;
         if (jterm_read_accent_conf(&rgb)) {
@@ -52872,6 +53007,7 @@ jterm_ctl_handle_line(char *line)
             jterm_accent_base_rgb = rgb;
             jterm_apply_accent(rgb);
         }
+        jterm_reload_terminal_font();
         return;
     }
 }
