@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=jterm
+GenericName=Terminal Emulator
+Comment=Wayland terminal emulator
+Exec=jterm
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupNotify=true
