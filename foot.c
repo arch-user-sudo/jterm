@@ -21058,7 +21058,8 @@ term_destroy(struct terminal *term)
     shm_chain_free(term->render.chains.csd);
     shm_chain_free(term->render.chains.overlay);
     shm_chain_free(term->render.chains.jterm_bg);
-    free(term->render.jterm_bg.tmp);
+    if (term->render.jterm_bg.tmp != NULL)
+        munmap(term->render.jterm_bg.tmp, term->render.jterm_bg.tmp_size);
     pixman_region32_fini(&term->render.last_overlay_clip);
 
     tll_free(term->tab_stops);
@@ -39398,10 +39399,23 @@ jterm_bg_paint(struct terminal *term)
             CAIRO_FORMAT_RGBA128F, buf->width);
         const size_t need = (size_t)stride * buf->height;
         if (term->render.jterm_bg.tmp_size < need) {
-            void *tmp = realloc(term->render.jterm_bg.tmp, need);
-            if (tmp != NULL) {
+            /*
+             * mmap, not malloc: at full-HD this is 32MiB, we
+             * release it after every paint (see below), and
+             * going through the heap would leave it stranded
+             * in the arena top until malloc_trim.
+             */
+            if (term->render.jterm_bg.tmp != NULL)
+                munmap(term->render.jterm_bg.tmp,
+                       term->render.jterm_bg.tmp_size);
+            void *tmp = mmap(NULL, need, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (tmp != MAP_FAILED) {
                 term->render.jterm_bg.tmp = tmp;
                 term->render.jterm_bg.tmp_size = need;
+            } else {
+                term->render.jterm_bg.tmp = NULL;
+                term->render.jterm_bg.tmp_size = 0;
             }
         }
         if (term->render.jterm_bg.tmp != NULL &&
@@ -39493,6 +39507,19 @@ jterm_bg_paint(struct terminal *term)
         }
     }
 #endif
+
+    /*
+     * Release the float scratch buffer: it is width*height*16
+     * bytes (33MiB at 1920x1080) and only used by the dither
+     * pass above.  Retaining it for the lifetime of the terminal
+     * made a server's RSS grow by that much per open window.
+     * Paints are rare (resize settle, accent/alpha changes), so
+     * it is reallocated on the next paint instead.
+     */
+    if (term->render.jterm_bg.tmp != NULL)
+        munmap(term->render.jterm_bg.tmp, term->render.jterm_bg.tmp_size);
+    term->render.jterm_bg.tmp = NULL;
+    term->render.jterm_bg.tmp_size = 0;
 
     if (!painted && !ten_bgr) {
         /* Direct path (mid-resize, or float scratch unavailable) */
