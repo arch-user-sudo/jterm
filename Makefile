@@ -83,7 +83,7 @@ ifeq ($(HAVE_EXT_BG_EFFECT),1)
 FEATURE_CFLAGS += -DHAVE_EXT_BACKGROUND_EFFECT=1
 endif
 
-CFLAGS  ?= -O2 -g
+CFLAGS  ?= -march=native -O2 -g -flto
 CFLAGS  += -std=c11 -Wall -Wextra -Wpedantic -Wstrict-aliasing -fstrict-aliasing \
            -D_GNU_SOURCE=200809L \
            -DJTERM_DEFAULT_TERM=\"$(DEFAULT_TERMINFO)\" \
