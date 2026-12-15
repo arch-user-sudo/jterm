@@ -81,7 +81,7 @@
 
 #if defined(JTERM_MONOLITH) || defined(JTERM_MONOLITH_CLIENT)
 #include <pixman.h>
-#include <tllist.h>
+#include "tllist.c"  /* vendored tllist 1.1.0: header-only, see tllist.c */
 #if defined(JTERM_GRAPHEME_CLUSTERING)
 #include <utf8proc.h>
 #endif
@@ -89,7 +89,7 @@
 
 #if defined(JTERM_MONOLITH)
 #include <cairo.h>
-#include <fcft/fcft.h>
+#include "fcft.h"  /* vendored fcft 3.3.3 public header; implementation in fcft.c */
 #include <fontconfig/fontconfig.h>
 #include <wayland-client.h>
 #include <wayland-cursor.h>

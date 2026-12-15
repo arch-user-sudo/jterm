@@ -32,8 +32,13 @@ ENABLE_IME               ?= 1
 ENABLE_GRAPHEME_CLUSTERING ?= $(shell $(PKG_CONFIG) --exists libutf8proc && echo 1 || echo 0)
 
 # Dependencies
-PKGS_JTERM = pixman-1 wayland-client wayland-cursor xkbcommon fontconfig fcft cairo tllist
-PKGS_CLIENT = tllist pixman-1
+# fcft and tllist are vendored in this directory (fcft.c/fcft.h and
+# tllist.c), so they are no longer found via pkg-config. fcft's own
+# dependencies (pixman-1, fontconfig, freetype2, harfbuzz, libutf8proc)
+# are listed directly; tllist is header-only and is #included as
+# tllist.c by foot.c/fcft.c (see the banner in tllist.c).
+PKGS_JTERM = pixman-1 wayland-client wayland-cursor xkbcommon fontconfig cairo harfbuzz freetype2 libutf8proc
+PKGS_CLIENT = pixman-1
 
 ifeq ($(ENABLE_GRAPHEME_CLUSTERING),1)
 PKGS_JTERM += libutf8proc
@@ -162,15 +167,25 @@ $(BUILDDIR)/%.o: $(BUILDDIR)/%.c $(WL_HEADERS) $(GEN_H) | $(BUILDDIR)
 
 # --- binaries ---
 
-$(BUILDDIR)/jterm: foot.c $(GEN_H) $(GEN_C) $(WL_HEADERS) $(WL_SRCS) $(BUILDDIR)/srgb.c | $(BUILDDIR)
+# Vendored fcft 3.3.3 (see fcft.c). tllist has no object file: it is
+# header-only and #included as tllist.c by foot.c and fcft.c.
+# The -Wno-* flags silence warnings that upstream fcft/nanosvg code
+# triggers under this project's -Wextra (they are not enabled by
+# upstream's own build).
+$(BUILDDIR)/fcft.o: fcft.c fcft.h tllist.c | $(BUILDDIR)
+	$(CC) $(CFLAGS) $(CFLAGS_PKG_JTERM) $(COMMON_INCLUDES) \
+		-Wno-unused-parameter -Wno-sign-compare \
+		-c -o $@ fcft.c
+
+$(BUILDDIR)/jterm: foot.c fcft.c fcft.h tllist.c $(GEN_H) $(GEN_C) $(WL_HEADERS) $(WL_SRCS) $(BUILDDIR)/srgb.c $(BUILDDIR)/fcft.o | $(BUILDDIR)
 	$(CC) $(CFLAGS) $(CFLAGS_PKG_JTERM) $(COMMON_INCLUDES) -DJTERM_MONOLITH \
-		-o $@ foot.c $(BUILDDIR)/srgb.c $(WL_SRCS) $(LIBS_PKG_JTERM) $(LDFLAGS)
+		-o $@ foot.c $(BUILDDIR)/fcft.o $(BUILDDIR)/srgb.c $(WL_SRCS) $(LIBS_PKG_JTERM) $(LDFLAGS)
 
 $(BUILDDIR)/jtermctl: jtermctl.c | $(BUILDDIR)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 # Legacy/individual targets (optional)
-$(BUILDDIR)/jtermclient: foot.c | $(BUILDDIR)
+$(BUILDDIR)/jtermclient: foot.c tllist.c | $(BUILDDIR)
 	$(CC) $(CFLAGS) $(CFLAGS_PKG_CLIENT) $(COMMON_INCLUDES) -DJTERM_MONOLITH_CLIENT \
 		-o $@ foot.c $(LIBS_PKG_CLIENT) $(LDFLAGS)
 
