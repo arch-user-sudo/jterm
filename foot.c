@@ -8893,9 +8893,11 @@ lookup_capability(const char *name, const char **value)
 
     while (left > 0) {
         const char *cap = p;
-        const char *val = cap + strlen(cap) + 1;
+        const size_t cap_len = strlen(cap);
+        const char *val = cap + cap_len + 1;
+        const size_t val_len = strlen(val);
 
-        size_t size = strlen(cap) + 1 + strlen(val) + 1;;
+        size_t size = cap_len + 1 + val_len + 1;
         xassert(size <= left);
         p += size;
         left -= size;
@@ -9488,8 +9490,9 @@ osc_from_clipboard_cb(char *text, size_t size, void *user)
 
     char *chunk = base64_encode((const uint8_t *)t, left / 3 * 3);
     xassert(chunk != NULL);
-    xassert(strlen(chunk) % 4 == 0);
-    term_paste_data_to_slave(term, chunk, strlen(chunk));
+    const size_t chunk_len = strlen(chunk);
+    xassert(chunk_len % 4 == 0);
+    term_paste_data_to_slave(term, chunk, chunk_len);
     free(chunk);
 }
 
@@ -39326,14 +39329,17 @@ jterm_glow_sample_alpha(cairo_surface_t *s, double cx, double cy,
     if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS)
         return 0.0;
     const int size = cairo_image_surface_get_width(s);
-    const unsigned char *data = cairo_image_surface_get_data(s);
-    const int stride_words = cairo_image_surface_get_stride(s) / 4;
-    if (!data || size <= 0 || stride_words <= 0)
+    if (size <= 0)
         return 0.0;
 
     double px = (((double)x - cx) / radius) * 0.5 * size - 0.5;
     double py = (((double)y - cy) / radius) * 0.5 * size - 0.5;
     if (px < -0.5 || px > size - 0.5 || py < -0.5 || py > size - 0.5)
+        return 0.0;
+
+    const unsigned char *data = cairo_image_surface_get_data(s);
+    const int stride_words = cairo_image_surface_get_stride(s) / 4;
+    if (!data || stride_words <= 0)
         return 0.0;
 
     int x0 = (int)floor(px), y0 = (int)floor(py);
@@ -39587,15 +39593,17 @@ jterm_bg_paint_analytic(struct terminal *term, struct buffer *buf,
     const float radius1 = 520.0f * s;
     const float cx2 = 36.0f * s, cy2 = 30.0f * s;
     const float radius2 = 260.0f * s;
+    const float radius1_sq = radius1 * radius1;
+    const float radius2_sq = radius2 * radius2;
 
-    float *rows[2];
-    rows[0] = xmalloc(sizeof(float) * 3 * (size_t)width);
-    rows[1] = xmalloc(sizeof(float) * 3 * (size_t)width);
+    const size_t row_size = 3 * (size_t)width;
+    float *rows_data = xmalloc(sizeof(float) * row_size * 2);
+    float *rows[2] = { rows_data, rows_data + row_size };
 
     jterm_bg_build_row(rows[0], width, 0, height, af,
                        prof_ambient, prof_corner,
-                       cx1, cy1, radius1, radius1 * radius1,
-                       cx2, cy2, radius2, radius2 * radius2,
+                       cx1, cy1, radius1, radius1_sq,
+                       cx2, cy2, radius2, radius2_sq,
                        ar, ag, ab);
 
     for (int y = 0; y < height; y++) {
@@ -39605,8 +39613,8 @@ jterm_bg_paint_analytic(struct terminal *term, struct buffer *buf,
         if (y + 1 < height) {
             jterm_bg_build_row(nxt, width, y + 1, height, af,
                                prof_ambient, prof_corner,
-                               cx1, cy1, radius1, radius1 * radius1,
-                               cx2, cy2, radius2, radius2 * radius2,
+                               cx1, cy1, radius1, radius1_sq,
+                               cx2, cy2, radius2, radius2_sq,
                                ar, ag, ab);
         }
 
@@ -39659,8 +39667,7 @@ jterm_bg_paint_analytic(struct terminal *term, struct buffer *buf,
         }
     }
 
-    free(rows[0]);
-    free(rows[1]);
+    free(rows_data);
     return true;
 }
 
@@ -43459,7 +43466,8 @@ static void
 render_urls(struct terminal *term)
 {
     struct wl_window *win = term->window;
-    xassert(tll_length(win->urls) > 0);
+    const size_t url_count = tll_length(win->urls);
+    xassert(url_count > 0);
 
     const float scale = term->scale;
     const int x_margin = (int)roundf(2 * scale);
@@ -43507,18 +43515,18 @@ render_urls(struct terminal *term)
         char32_t *text;
         int x;
         int y;
-    } info[tll_length(win->urls)];
+    } info[url_count];
 
     /* For shm_get_many() */
-    int widths[tll_length(win->urls)];
-    int heights[tll_length(win->urls)];
+    int widths[url_count];
+    int heights[url_count];
 
     size_t render_count = 0;
+    const size_t entered_key_len = c32len(term->url.keys);
 
     tll_foreach(win->urls, it) {
         const struct url *url = it->item.url;
         const char32_t *key = url->key;
-        const size_t entered_key_len = c32len(term->url.keys);
 
         if (key == NULL) {
             /* TODO: if we decide to use the .text field, we cannot
@@ -43532,6 +43540,7 @@ render_urls(struct terminal *term)
         if (surf == NULL || sub_surf == NULL)
             continue;
 
+        const size_t key_len = c32len(key);
         bool hide = false;
         const struct coord *pos = &url->range.start;
         const int _row
@@ -43541,7 +43550,7 @@ render_urls(struct terminal *term)
 
         if (_row < view_start || _row > view_end)
             hide = true;
-        if (c32len(key) <= entered_key_len)
+        if (key_len <= entered_key_len)
             hide = true;
         if (c32ncasecmp(term->url.keys, key, entered_key_len) != 0)
             hide = true;
@@ -43573,8 +43582,6 @@ render_urls(struct terminal *term)
             term->width - term->margins.left - term->margins.right - x;
         const int max_cols = max_width / term->cell_width;
 
-        const size_t key_len = c32len(key);
-
         size_t url_len = mbstoc32(NULL, url->url, 0);
         if (url_len == (size_t)-1)
             url_len = 0;
@@ -43595,7 +43602,7 @@ render_urls(struct terminal *term)
             c32ncpy(label, key, chars);
 
         /* Upper case the key characters */
-        for (size_t i = 0; i < c32len(key); i++)
+        for (size_t i = 0; i < key_len; i++)
             label[i] = toc32upper(label[i]);
 
         /* Blank already entered key characters */
@@ -43613,8 +43620,9 @@ render_urls(struct terminal *term)
          */
 
         int cols = 0;
+        const size_t label_len = c32len(label);
 
-        for (size_t i = 0; i <= c32len(label); i++) {
+        for (size_t i = 0; i <= label_len; i++) {
             int _cols = c32swidth(label, i);
 
             if (_cols == -1)
